@@ -17,6 +17,7 @@ import (
 	"github.com/opentofu/opentofu/internal/engine/internal/exec"
 	"github.com/opentofu/opentofu/internal/lang/eval"
 	"github.com/opentofu/opentofu/internal/lang/evalchecks"
+	"github.com/opentofu/opentofu/internal/lang/marks"
 	"github.com/opentofu/opentofu/internal/plans"
 	"github.com/opentofu/opentofu/internal/plans/objchange"
 	"github.com/opentofu/opentofu/internal/providers"
@@ -194,7 +195,7 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 		}
 	}
 
-	unmarkedConfigVal, _ := inst.ConfigVal.UnmarkDeep()
+	configVal := inst.ConfigVal
 
 	var prevState *resources.ManagedResourceStateWithIdentity
 	if prevStateInfo.state != nil {
@@ -253,6 +254,7 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 			providerInst,
 			resourceType,
 			meta.ImportStatement,
+			configVal,
 		)
 		diags = diags.Append(moreDiags)
 		if diags.HasErrors() {
@@ -264,7 +266,7 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 
 			if isGeneratingConfiguration {
 				// Pretend the configuration always was the imported value.
-				unmarkedConfigVal = prevState.Value
+				configVal = prevState.Value
 
 				planGenConfig, moreDiags = resourceType.GenerateConfigFor(ctx, prevState.Value, providerInst, inst.Addr)
 				diags = diags.Append(moreDiags)
@@ -328,15 +330,26 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 			ret.RefreshedValue = prevState.Value
 			if isGeneratingConfiguration {
 				// Pretend the configuration always was the refreshed value.
-				unmarkedConfigVal = prevState.Value
+				configVal = prevState.Value
 			}
 
 			schema, moreDiags := resourceType.LoadSchema(ctx)
 			diags = diags.Append(moreDiags)
+
+			var driftMarks []cty.PathValueMarks
 			prevState.Value = objchange.MarkChanges(schema.Block, ret.UpgradedValue, prevState.Value, func(path cty.Path) any {
+				dm := newDriftMark(inst.Addr, path)
+				driftMarks = append(driftMarks, cty.PathValueMarks{
+					Path:  path,
+					Marks: cty.ValueMarks{dm: struct{}{}},
+				})
 				// NOTE: The path given here is mutable and must be copied if it is to be saved.
-				return newDriftMark(inst.Addr, path)
+				return dm
 			})
+
+			// Also apply the drift marks to the incoming config
+			// This is a bit weird, but is needed due to marks handling in rt.PlanChanges
+			configVal = configVal.MarkWithPaths(driftMarks)
 
 			// Improve what we know about the potential value
 			ret.PlaceholderValue = prevState.Value
@@ -377,11 +390,11 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 
 	planChangesCtx := ctx
 	if cb := tracer.StartManagedResourceInstanceObjectPlanChanges; cb != nil {
-		planChangesCtx = cb(ctx, inst.Addr.CurrentObject(), current.Value, unmarkedConfigVal)
+		planChangesCtx = cb(ctx, inst.Addr.CurrentObject(), current.Value, configVal)
 	}
 	planResp, planDiags := resourceType.PlanChanges(planChangesCtx, &resources.ManagedResourcePlanRequest{
 		Current:            current,
-		DesiredValue:       unmarkedConfigVal,
+		DesiredValue:       configVal,
 		IgnoreChangesPaths: inst.IgnoreChangesPaths,
 	}, ret.Addr)
 	diags = diags.Append(planDiags)
@@ -480,7 +493,7 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 		createPlanResp, planDiags := resourceType.PlanChanges(ctx, &resources.ManagedResourcePlanRequest{
 			// "Current" is intentionally not set here, because we're asking
 			// for a plan to create a new object matching the configuration.
-			DesiredValue: unmarkedConfigVal,
+			DesiredValue: configVal,
 		}, ret.Addr)
 		diags = diags.Append(planDiags)
 		if planDiags.HasErrors() {
@@ -547,6 +560,17 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 		}
 	}
 
+	if plannedAction == plans.NoOp {
+		// Check to see if the encodable marks (sensitive, etc...) have changed
+		_, currentPVM := planResp.Current.Value.UnmarkDeepWithPaths()
+		_, plannedPVM := planResp.Planned.Value.UnmarkDeepWithPaths()
+		currentPVM = states.FilterEncodableMarks(currentPVM)
+		plannedPVM = states.FilterEncodableMarks(plannedPVM)
+		if !marks.MarksEqual(currentPVM, plannedPVM) {
+			plannedAction = plans.Update
+		}
+	}
+
 	// (a "desired" object cannot have a Delete action; we handle those cases
 	// in planOrphanManagedResourceInstance and planDeposedManagedResourceInstanceObject below.)
 	ret.PlannedChange = &plans.ResourceInstanceChange{
@@ -601,8 +625,6 @@ func (p *planGlue) planDesiredManagedResourceInstance(
 	if cb := tracer.EndManagedResourceInstanceObjectPlanChanges; cb != nil {
 		plannedVal := cty.DynamicVal
 		if planResp.Planned.Value != cty.NilVal {
-			// TODO: Should apply "sensitive" marks here where appropriate in
-			// case the tracer is reporting events in the UI.
 			plannedVal = planResp.Planned.Value
 		}
 		cb(planChangesCtx, inst.Addr.CurrentObject(), plannedAction, current.Value, plannedVal, diags)
@@ -934,6 +956,7 @@ func processMoveOrUpgrade(
 			ResourceType:          prevRoundState.ResourceType,
 			SchemaVersion:         prevRoundState.SchemaVersion,
 			ValueJSON:             prevRoundState.Value.ValueJSON,
+			ValueMarks:            prevRoundState.Value.ValueMarks(),
 			Private:               prevRoundState.Private,
 			IdentitySchemaVersion: prevRoundState.IdentitySchemaVersion,
 			IdentityJSON:          prevRoundState.Identity.ValueJSON,
@@ -943,8 +966,6 @@ func processMoveOrUpgrade(
 		if cb := tracer.EndManagedResourceInstanceObjectMove; cb != nil {
 			updatedVal := cty.DynamicVal
 			if updatedState.Value != cty.NilVal {
-				// TODO: Should apply "sensitive" marks here where appropriate in
-				// case the tracer is reporting events in the UI.
 				updatedVal = updatedState.Value
 			}
 			cb(moveCtx, addr, updatedVal, diags)
@@ -960,6 +981,7 @@ func processMoveOrUpgrade(
 		updatedState, moreDiags = resourceType.UpgradeState(upgradeCtx, &resources.ManagedResourceUpgradeStateRequest{
 			SchemaVersion:         prevRoundState.SchemaVersion,
 			ValueJSON:             prevRoundState.Value.ValueJSON,
+			ValueMarks:            prevRoundState.Value.ValueMarks(),
 			Private:               prevRoundState.Private,
 			IdentitySchemaVersion: prevRoundState.IdentitySchemaVersion,
 			IdentityJSON:          prevRoundState.Identity.ValueJSON,
@@ -969,8 +991,6 @@ func processMoveOrUpgrade(
 		if cb := tracer.EndManagedResourceInstanceObjectUpgrade; cb != nil {
 			updatedVal := cty.DynamicVal
 			if updatedState.Value != cty.NilVal {
-				// TODO: Should apply "sensitive" marks here where appropriate in
-				// case the tracer is reporting events in the UI.
 				updatedVal = updatedState.Value
 			}
 			cb(upgradeCtx, addr, updatedVal, diags)
@@ -991,6 +1011,7 @@ func processImport(
 	providerInst addrs.AbsProviderInstanceCorrect,
 	resourceType *resources.ManagedResourceType,
 	stmt *eval.ImportStatement,
+	configVal cty.Value,
 ) (*resources.ManagedResourceStateWithIdentity, *states.ResourceInstanceObjectFullSrc, tfdiags.Diagnostics) {
 	tracer := contextTracer(ctx)
 
@@ -998,12 +1019,16 @@ func processImport(
 		ID:       stmt.ID,
 		Identity: stmt.Identity,
 	}
+	_, configMarks := configVal.UnmarkDeepWithPaths()
 
 	importCtx := ctx
 	if cb := tracer.StartManagedResourceInstanceObjectImport; cb != nil {
 		importCtx = cb(ctx, addr, importTarget)
 	}
-	importState, diags := resourceType.ImportState(importCtx, &resources.ManagedResourceImportStateRequest{Target: importTarget}, addr)
+	importState, diags := resourceType.ImportState(importCtx, &resources.ManagedResourceImportStateRequest{
+		Target:     importTarget,
+		ValueMarks: configMarks,
+	}, addr)
 	if diags.HasErrors() {
 		return nil, nil, diags
 	}
@@ -1013,7 +1038,6 @@ func processImport(
 	}
 
 	// Fake updatedState for refresh
-	// TODO sensitive handling
 	importStateFull := &states.ResourceInstanceObjectFullSrc{
 		Private: importState.Private,
 		Status:  states.ObjectReady,
@@ -1062,8 +1086,6 @@ func processRefresh(
 	}
 
 	if cb := tracer.EndManagedResourceInstanceObjectRefresh; cb != nil {
-		// TODO: Should apply "sensitive" marks here where appropriate in
-		// case the tracer is reporting events in the UI.
 		cb(refreshCtx, addr, prevValueForTracing, prevState.Value, diags)
 	}
 
@@ -1092,7 +1114,6 @@ func encodeManagedResourceStateWithIdentity(
 		return diags
 	}
 
-	// TODO this probably interacts poorly with sensitive handling as newState is typically not marked
 	encodedVal, err := states.EncodeValueJSONWithMetadata(newState.Value, schema.ImpliedType())
 	if err != nil {
 		diags = diags.Append(tfdiags.Sourceless(
